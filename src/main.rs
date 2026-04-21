@@ -1,4 +1,9 @@
-use std::{collections::HashSet, env, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    net::SocketAddr,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -16,10 +21,25 @@ use tracing::{error, info};
 #[derive(Clone)]
 struct AppState {
     allowed_keys: Arc<HashSet<String>>,
-    upstream_base_url: String,
-    upstream_api_key: String,
+    providers: Arc<HashMap<String, ProviderConfig>>,
     client: Client,
 }
+
+#[derive(Clone)]
+struct ProviderConfig {
+    base_url: String,
+    auth: UpstreamAuth,
+    route_prefix: String,
+    request_rewriter: RequestRewriter,
+}
+
+#[derive(Clone)]
+enum UpstreamAuth {
+    BearerToken(String),
+    BasicAuth { username: String, password: String },
+}
+
+type RequestRewriter = fn(&str, Vec<u8>) -> Vec<u8>;
 
 #[derive(Serialize)]
 struct ErrorResponse {
@@ -38,6 +58,8 @@ async fn main() -> Result<()> {
         .route("/health", any(health))
         .route("/v1", any(proxy_openai))
         .route("/v1/*path", any(proxy_openai))
+        .route("/proxy/:provider", any(proxy_provider))
+        .route("/proxy/:provider/*path", any(proxy_provider_with_path))
         .with_state(state);
 
     info!(%bind_addr, "Starting OpenAI key-injection proxy");
@@ -72,10 +94,9 @@ fn parse_bind_addr() -> Result<SocketAddr> {
 }
 
 fn load_state() -> Result<AppState> {
-    let upstream_api_key =
-        env::var("OPENAI_API_KEY").context("OPENAI_API_KEY is required for upstream forwarding")?;
-
-    let upstream_base_url =
+    let openai_api_key =
+        env::var("OPENAI_API_KEY").context("OPENAI_API_KEY is required for OpenAI forwarding")?;
+    let openai_base_url =
         env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com".to_string());
 
     let allowed_keys_raw = env::var("ALLOWED_API_KEYS")
@@ -95,10 +116,50 @@ fn load_state() -> Result<AppState> {
         .build()
         .context("failed to build reqwest client")?;
 
+    let mut providers = HashMap::new();
+    providers.insert(
+        "openai".to_string(),
+        ProviderConfig {
+            base_url: openai_base_url,
+            auth: UpstreamAuth::BearerToken(openai_api_key),
+            route_prefix: "/v1".to_string(),
+            request_rewriter: passthrough_rewriter,
+        },
+    );
+
+    if let Some(homeassistant_base_url) = optional_env("HOMEASSISTANT_BASE_URL") {
+        let homeassistant_api_key = env::var("HOMEASSISTANT_API_KEY")
+            .context("HOMEASSISTANT_API_KEY is required when HOMEASSISTANT_BASE_URL is set")?;
+        providers.insert(
+            "homeassistant".to_string(),
+            ProviderConfig {
+                base_url: homeassistant_base_url,
+                auth: UpstreamAuth::BearerToken(homeassistant_api_key),
+                route_prefix: "/api".to_string(),
+                request_rewriter: homeassistant_rewriter,
+            },
+        );
+    }
+
+    if let Some(caldav_base_url) = optional_env("CALDAV_BASE_URL") {
+        let username = env::var("CALDAV_USERNAME")
+            .context("CALDAV_USERNAME is required when CALDAV_BASE_URL is set")?;
+        let password = env::var("CALDAV_PASSWORD")
+            .context("CALDAV_PASSWORD is required when CALDAV_BASE_URL is set")?;
+        providers.insert(
+            "caldav".to_string(),
+            ProviderConfig {
+                base_url: caldav_base_url,
+                auth: UpstreamAuth::BasicAuth { username, password },
+                route_prefix: String::new(),
+                request_rewriter: passthrough_rewriter,
+            },
+        );
+    }
+
     Ok(AppState {
         allowed_keys: Arc::new(allowed_keys),
-        upstream_base_url,
-        upstream_api_key,
+        providers: Arc::new(providers),
         client,
     })
 }
@@ -111,8 +172,41 @@ async fn proxy_openai(
     State(state): State<AppState>,
     Path(path): Path<Option<String>>,
     Query(query): Query<std::collections::HashMap<String, String>>,
-    mut request: Request<Body>,
+    request: Request<Body>,
 ) -> impl IntoResponse {
+    proxy_request("openai", path, query, request, state).await
+}
+
+async fn proxy_provider(
+    State(state): State<AppState>,
+    Path(provider): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    request: Request<Body>,
+) -> impl IntoResponse {
+    proxy_request(&provider, None, query, request, state).await
+}
+
+async fn proxy_provider_with_path(
+    State(state): State<AppState>,
+    Path((provider, path)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    request: Request<Body>,
+) -> impl IntoResponse {
+    proxy_request(&provider, Some(path), query, request, state).await
+}
+
+async fn proxy_request(
+    provider_name: &str,
+    path: Option<String>,
+    query: std::collections::HashMap<String, String>,
+    request: Request<Body>,
+    state: AppState,
+) -> Response<Body> {
+    let provider = match state.providers.get(provider_name) {
+        Some(provider) => provider,
+        None => return not_found("unknown provider"),
+    };
+
     let client_key = match extract_bearer(request.headers()) {
         Some(k) => k,
         None => return unauthorized("missing or malformed Authorization header"),
@@ -133,14 +227,16 @@ async fn proxy_openai(
 
     let target_url = if path_suffix.is_empty() {
         format!(
-            "{}/v1{}",
-            state.upstream_base_url.trim_end_matches('/'),
+            "{}{}{}",
+            provider.base_url.trim_end_matches('/'),
+            provider.route_prefix,
             query_str
         )
     } else {
         format!(
-            "{}/v1/{}{}",
-            state.upstream_base_url.trim_end_matches('/'),
+            "{}{}/{}{}",
+            provider.base_url.trim_end_matches('/'),
+            provider.route_prefix,
             path_suffix,
             query_str
         )
@@ -169,17 +265,46 @@ async fn proxy_openai(
         upstream_req = upstream_req.header(name, value);
     }
 
-    upstream_req = upstream_req
-        .bearer_auth(&state.upstream_api_key)
-        .body(body_bytes);
+    let rewritten_body = (provider.request_rewriter)(&path_suffix, body_bytes.to_vec());
+    upstream_req = upstream_req.body(rewritten_body);
+
+    upstream_req = match &provider.auth {
+        UpstreamAuth::BearerToken(token) => upstream_req.bearer_auth(token),
+        UpstreamAuth::BasicAuth { username, password } => {
+            upstream_req.basic_auth(username, Some(password))
+        }
+    };
 
     match upstream_req.send().await {
         Ok(upstream_resp) => map_upstream_response(upstream_resp),
         Err(err) => {
             error!(%err, "upstream request failed");
-            bad_gateway("failed to reach upstream OpenAI endpoint")
+            bad_gateway("failed to reach upstream endpoint")
         }
     }
+}
+
+fn passthrough_rewriter(_: &str, body: Vec<u8>) -> Vec<u8> {
+    body
+}
+
+fn homeassistant_rewriter(path: &str, body: Vec<u8>) -> Vec<u8> {
+    if !path.starts_with("services/") {
+        return body;
+    }
+
+    body
+}
+
+fn optional_env(key: &str) -> Option<String> {
+    env::var(key).ok().and_then(|v| {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
 }
 
 fn map_upstream_response(upstream_resp: reqwest::Response) -> Response<Body> {
@@ -210,6 +335,10 @@ fn unauthorized(message: &str) -> Response<Body> {
 
 fn bad_gateway(message: &str) -> Response<Body> {
     json_error(StatusCode::BAD_GATEWAY, message)
+}
+
+fn not_found(message: &str) -> Response<Body> {
+    json_error(StatusCode::NOT_FOUND, message)
 }
 
 fn internal_error(message: &str) -> Response<Body> {
